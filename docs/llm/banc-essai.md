@@ -160,7 +160,7 @@ Relevées sur chaque modèle pendant tout le banc, pas notées par thème :
 ## Notation
 
 - **Vérification automatique** partout où c'est possible : réponse exacte, schéma JSON, tests unitaires, appels d'outils comparés à l'attendu.
-- **Juge LLM** pour le reste, avec une rubrique écrite par épreuve. Le juge ne note jamais un modèle de sa propre famille. Les sorties sont présentées sans le nom du modèle, et par paires pour le ton et la rédaction.
+- **Juge LLM** pour le reste, avec une rubrique écrite par épreuve. Un seul juge note tous les modèles, sa propre famille comprise : le panel de juges n'a pas montré de préférence pour sa famille (voir `bench/README.md`). Les sorties sont présentées sans le nom du modèle, et par paires pour le ton et la rédaction.
 - **Contrôle humain** : un échantillon de chaque thème est noté par des membres, pour calibrer le juge. Le français (D) et l'accueil (I4) ont toujours une part notée à la main.
 - **Score par thème** sur 100, par niveau de difficulté, avec l'intervalle de confiance quand le nombre d'épreuves est faible.
 

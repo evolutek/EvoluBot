@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -29,12 +30,14 @@ PROMPTFOO = ["npx", "--yes", "promptfoo@0.124.1", "eval"]
 
 # These connections share one quota across their models; the others limit each model separately.
 QUOTA_COMMUN = {"cloudflare-ai", "openrouter"}
-# The judge never grades its own family (docs/llm/banc-essai.md).
-JUGE = "mistral/mistral-large-4"
-JUGE_DE_MISTRAL = "groq/openai/gpt-oss-120b"
+# One judge for every model, its own family included: the panel showed no self-preference.
+JUGE = "groq/qwen/qwen3.8-27b"
 # Second opinions on the same stored answers, kept apart from the ranking: do the results depend on the judge?
-# Unlike the main judge, they may grade their own family; the comparison marks those cells with *.
-PANEL = ["groq/qwen/qwen3.8-27b", "zai-api/glm-4.5-flash", "groq/openai/gpt-oss-120b"]
+# The comparison marks with * the cells where a judge grades its own family.
+PANEL = ["zai-api/glm-4.5-flash", "groq/openai/gpt-oss-120b"]
+# Main judges until mistral-large-4 left the provider's catalogue (2026-11-13). Their verdicts stay
+# in the panel journal for comparison; nothing asks them again.
+ANCIENS_JUGES = ["mistral/mistral-large-4"]
 FAMILLES = {"ministral": "mistral", "magistral": "mistral", "codestral": "mistral", "leanstral": "mistral",
             "mistral": "mistral", "qwq": "qwen", "qwen": "qwen", "glm": "glm", "gpt-oss": "gpt-oss"}
 
@@ -96,18 +99,8 @@ def voie_de(modele):
     return fournisseur if fournisseur in QUOTA_COMMUN else modele
 
 
-def juge_de(modele):
-    return JUGE_DE_MISTRAL if modele.startswith("mistral/") else JUGE
-
-
 def famille(modele):
     return next((f for nom, f in FAMILLES.items() if nom in modele.lower()), modele)
-
-
-def jugeable(juge, modele):
-    # A panel judge also grades its own family, to see whether it favours it; it only skips the answers
-    # it already grades as the main judge.
-    return juge != juge_de(modele)
 
 
 def lire_journal(fichier=JOURNAL):
@@ -258,13 +251,15 @@ class Voie(threading.Thread):
     def enregistrer(self, rep, modele, c, statut, **extra):
         cle = (modele, c["description"], rep)
         self.faits[cle] = c["theme"]
+        if c["juge"] and statut == "note":
+            extra["juge"] = JUGE
         noter({
             "modele": modele, "description": c["description"], "rep": rep, "statut": statut,
             "theme": c["theme"], "capacite": c["capacite"], "niveau": c["niveau"], **extra,
         })
 
     def juge_pour(self, modele):
-        return juge_de(modele)
+        return JUGE
 
     def juge_limite(self, modele, raison):
         self.juges.limite(self.juge_pour(modele))
@@ -440,8 +435,7 @@ class VoieJuge(Voie):
     def restant(self):
         for l in lire_journal():
             c = self.par_description.get(l.get("description"))
-            if c and l["statut"] == "note" and jugeable(self.juge, l["modele"]) \
-                    and (l["modele"], l["description"], l["rep"]) not in self.faits:
+            if c and l["statut"] == "note" and (l["modele"], l["description"], l["rep"]) not in self.faits:
                 yield l["rep"], l["modele"], c
 
     def lot_suivant(self):
@@ -521,17 +515,14 @@ def etat(_):
         if p:
             fin = f"  pause {int(p['jusqua'] - time.time())} s : {p['raison'][:60]}"
         print(f"{modele:50} {sum(c.values()):4}/{total:<4}  {c['note']:5} {c['impossible']:11} {c['erreur']:7}{fin}")
-    a_juger = Counter()
-    for l in lignes:
-        if l.get("statut") == "note" and l["description"] in {c["description"] for c in epreuves() if c["juge"]}:
-            for juge in PANEL:
-                a_juger[juge] += jugeable(juge, l["modele"])
+    a_juge = {c["description"] for c in epreuves() if c["juge"]}
+    a_juger = sum(l.get("statut") == "note" and l["description"] in a_juge for l in lignes)
     faits = Counter(l["juge"] for l in lire_journal(JUGEMENTS))
     print("\npanel de juges (sur les épreuves déjà notées par le juge principal)")
     for juge in PANEL:
         p = pauses.get(f"juge {juge}")
         fin = f"  pause {int(p['jusqua'] - time.time())} s" if p and p["jusqua"] > time.time() else ""
-        print(f"{juge:50} {faits[juge]:5}/{a_juger[juge]:<5}{fin}")
+        print(f"{juge:50} {faits[juge]:5}/{a_juger:<5}{fin}")
 
 
 def classement(_):
@@ -576,7 +567,7 @@ def juges(_):
             panel[l["juge"]][(l["modele"], l["description"], l["rep"])] = l
     print(f"{len(principal)} épreuves à juge notées par le juge principal\n")
     print(f"{'juge':32} {'notées':>7} {'même verdict':>13} {'écart moyen':>12}")
-    for juge in PANEL:
+    for juge in PANEL + ANCIENS_JUGES:
         communs = [k for k in panel[juge] if k in principal]
         if not communs:
             print(f"{juge:32} {0:7}")
@@ -586,15 +577,54 @@ def juges(_):
         print(f"{juge:32} {len(communs):7} {accord * 100:12.0f} % {ecart * 100:11.0f}")
     print("\nScore moyen des épreuves à juge, par juge contre le juge principal, sur les mêmes épreuves (* : le juge note sa propre famille ; — : pas encore jugé)\n")
     modeles_vus = sorted({k[0] for k in principal})
-    print(f"{'modèle':46} {'principal':>9} " + " ".join(f"{j.split('/')[-1][:12]:>12}" for j in PANEL))
+    print(f"{'modèle':46} {'principal':>9} " + " ".join(f"{j.split('/')[-1][:12]:>12}" for j in PANEL + ANCIENS_JUGES))
     for m in modeles_vus:
         cellules = []
-        for juge in PANEL:
+        for juge in PANEL + ANCIENS_JUGES:
             communs = [k for k in panel[juge] if k[0] == m and k in principal]
             soi = "*" if famille(juge) == famille(m) else " "
             cellules.append(f"{statistics.mean(panel[juge][k]['score'] or 0 for k in communs) * 100:4.0f}{soi}vs {statistics.mean(principal[k]['score'] or 0 for k in communs) * 100:3.0f}" if communs else "—")
         tous = [principal[k]["score"] or 0 for k in principal if k[0] == m]
         print(f"{m[:46]:46} {statistics.mean(tous) * 100:9.0f} " + " ".join(f"{x:>12}" for x in cellules))
+
+
+def changer_juge(_):
+    """Aligns the journals on JUGE after it replaced another main judge. Run it with the benchmark stopped.
+
+    Each graded case takes the verdict JUGE gave it as a panel judge, and its former verdict moves to the
+    panel journal under its judge's name. A case JUGE has not graded leaves the journal and is graded again.
+    """
+    a_juge = {c["description"] for c in epreuves() if c["juge"]}
+    cle = lambda l: (l["modele"], l["description"], l["rep"])
+    jugements = lire_journal(JUGEMENTS)
+    du_juge = {cle(l): l for l in jugements if l["juge"] == JUGE and l["statut"] == "note"}
+    deja = {(l["juge"], cle(l)) for l in jugements}
+    journal, repris, a_refaire = [], 0, 0
+    panel = [l for l in jugements if l["juge"] != JUGE]
+    for l in lire_journal():
+        if l.get("statut") != "note" or l["description"] not in a_juge or l.get("juge") == JUGE:
+            journal.append(l)
+            continue
+        # Lines written before the judge was recorded: gpt-oss-120b graded Mistral's models, mistral-large-4 the rest.
+        ancien = l.get("juge") or ("groq/openai/gpt-oss-120b" if l["modele"].startswith("mistral/") else ANCIENS_JUGES[0])
+        if (ancien, cle(l)) not in deja:
+            panel.append({**l, "juge": ancien})
+        nouveau = du_juge.get(cle(l))
+        if nouveau is None:
+            a_refaire += 1
+            continue
+        journal.append({**l, "juge": JUGE, **{k: nouveau.get(k) for k in ("reussi", "score", "raison")}})
+        repris += 1
+    if not repris and not a_refaire:
+        print("rien à changer")
+        return
+    jour = time.strftime("%Y-%m-%dT%H%M%S")
+    for fichier, lignes in ((JOURNAL, journal), (JUGEMENTS, panel)):
+        shutil.copy2(fichier, fichier.with_name(f"{fichier.stem}-avant-{jour}.jsonl"))
+        provisoire = fichier.with_suffix(".tmp")
+        provisoire.write_text("".join(json.dumps(l, ensure_ascii=False) + "\n" for l in lignes))
+        provisoire.replace(fichier)
+    print(f"{repris} verdicts repris de {JUGE}, {a_refaire} épreuves à rejuger")
 
 
 def main():
@@ -608,6 +638,7 @@ def main():
     sous.add_parser("etat").set_defaults(fn=etat)
     sous.add_parser("classement").set_defaults(fn=classement)
     sous.add_parser("juges").set_defaults(fn=juges)
+    sous.add_parser("changer-juge").set_defaults(fn=changer_juge)
     args = parser.parse_args()
     args.fn(args)
 
